@@ -1,0 +1,64 @@
+[package]
+name = "rusha3"
+version = "0.7.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+authors = ["Sami Farin"]
+repository = "https://github.com/Safari77/rusha3"
+
+[dependencies]
+sha3 = "0.12"
+shake = "0.1"
+cshake = "0.2"
+k12 = { version = "0.5", features = ["alloc"] }
+base16ct = { version = "1", features = ["alloc"] }
+base32ct = { version = "0.3", features = ["alloc"] }
+clap = { version = "4.6", features = ["derive"] }
+base64 = "0.23"
+rayon = "1"
+memmap2 = "0.9"
+indicatif = { version = "0.18", features = ["improved_unicode"] }
+libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
+aligned-vec = "0.6"
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[[bin]]
+name = "rusha3"
+path = "src/rusha3.rs"
+
+[profile.release]
+opt-level = 3
+debug = true
+lto = true # Enable Link Time Optimization
+[lints.rust]
+unsafe_code = "warn"
+
+unused_must_use = "deny"
+
+[lints.clippy]
+# 1. Prevent DoS via unexpected panics
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+indexing_slicing = "warn"
+
+# 2. Prevent integer truncation & sign mismatch bugs
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+
+# 3. Async & Networking Safety (Tokio / Axum specific)
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+
+# 4. Strict correctness & clean resource cleanup
+exit = "deny"
+mem_forget = "deny"
+large_futures = "warn"

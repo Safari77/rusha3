@@ -1,0 +1,7 @@
+/target
+/Cargo.lock
+*~
+.*.sw?
+/tags
+/perf.data
+/perf.data.old
