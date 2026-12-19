@@ -1,3 +1,5 @@
+#![cfg_attr(windows, feature(windows_by_handle))]
+
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -1271,8 +1273,9 @@ fn file_key(file: &fs::File, _path: &Path) -> Option<u128> {
 /// Unique identity of a file: volume serial number + file index on Windows.
 ///
 /// Both come from GetFileInformationByHandle behind `Metadata` of the already
-/// opened handle (std::os::windows::fs::MetadataExt, stable since Rust 1.75),
-/// so they cannot race with the path being replaced between open() and stat().
+/// opened handle (`std::os::windows::fs::MetadataExt`, enabled on Windows via
+/// the nightly `windows_by_handle` feature), so they cannot race with the path
+/// being replaced between open() and stat().
 #[cfg(windows)]
 fn file_key(file: &fs::File, _path: &Path) -> Option<u128> {
     use std::os::windows::fs::MetadataExt;
