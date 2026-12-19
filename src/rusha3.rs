@@ -444,14 +444,16 @@ fn resolve_seed_arg(arg: &str) -> BoxResult<Vec<u8>> {
         let mut line = String::new();
 
         // Read up to the first line feed
-        let bytes_read = reader.read_line(&mut line)?;
+        let bytes_read =
+            reader.read_line(&mut line).map_err(|e| format!("seed file '{}': {}", path, e))?;
 
         if bytes_read == 0 {
             return Err(format!("Seed file '{}' is empty", path).into());
         }
 
-        // Strip the line feed (and optional carriage return)
-        let trimmed = line.trim_end_matches(['\n', '\r']);
+        // Strip a single LF or CRLF line terminator without clobbering a bare '\r'
+        let trimmed =
+            line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
         if trimmed.is_empty() {
             return Err(format!("Seed file '{}' contains no seed data", path).into());
         }
@@ -473,20 +475,35 @@ fn seed_bytes(args: &Args) -> BoxResult<Option<Vec<u8>>> {
     } else if let Some(s) = &args.seed_base32 {
         let raw = resolve_seed_arg(s)?;
         let cleaned = strip_ascii_whitespace(&raw);
-        let mut text = cleaned.as_slice();
+        let unpadded = cleaned.as_slice();
+        let mut text = unpadded;
         while let Some(stripped) = text.strip_suffix(b"=") {
             text = stripped;
+        }
+        let pad_len = unpadded.len().saturating_sub(text.len());
+        if pad_len > 0
+            && (text.is_empty()
+                || !unpadded.len().is_multiple_of(8)
+                || !matches!(pad_len, 1 | 3 | 4 | 6))
+        {
+            return Err("--seed-base32: invalid padding".into());
         }
         let text_str = std::str::from_utf8(text)
             .map_err(|e| format!("--seed-base32: invalid UTF-8: {}", e))?;
         Base32Unpadded::decode_vec(text_str)
             .or_else(|_| Base32Unpadded::decode_vec(&text_str.to_ascii_lowercase()))
-            .or_else(|_| Base32Unpadded::decode_vec(&text_str.to_ascii_uppercase()))
             .map_err(|e| format!("--seed-base32: {}", e))?
     } else if let Some(s) = &args.seed_hex {
         let raw = resolve_seed_arg(s)?;
-        let text = raw.trim_ascii();
-        let text = text.strip_prefix(b"0x").or_else(|| text.strip_prefix(b"0X")).unwrap_or(text);
+        let cleaned = strip_ascii_whitespace(&raw);
+        let (text, had_prefix) =
+            match cleaned.strip_prefix(b"0x").or_else(|| cleaned.strip_prefix(b"0X")) {
+                Some(rest) => (rest, true),
+                None => (cleaned.as_slice(), false),
+            };
+        if had_prefix && text.is_empty() {
+            return Err("--seed-hex: missing hex digits after 0x prefix".into());
+        }
         base16ct::lower::decode_vec(text.to_ascii_lowercase())
             .map_err(|e| format!("--seed-hex: {}", e))?
     } else {
@@ -2564,17 +2581,23 @@ fn run(mut args: Args) -> BoxResult<i32> {
     // than forcing the user to pass --no-mmap explicitly.
     let no_mmap = args.no_mmap || args.directio;
 
-    // 4. Prepare the seed bytes before validate_options so that an explicitly
-    // empty seed (which resolves to None) is treated the same as no seed.
-    let seed = seed_bytes(&args)?;
+    // 4. Validate options before reading any seed file so unsupported
+    // algorithms never touch the filesystem. An explicitly empty literal seed
+    // is treated the same as no seed.
+    let has_nonempty_seed_arg = [&args.seed, &args.seed_base64, &args.seed_base32, &args.seed_hex]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.is_empty());
 
     validate_options(
         args.algorithm,
         args.size,
-        seed.is_some(),
+        has_nonempty_seed_arg,
         &args.cshake_function,
         args.ignore_symlinks,
     )?;
+
+    let seed = seed_bytes(&args)?;
 
     let spec = HashSpec {
         algorithm: args.algorithm,
