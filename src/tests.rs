@@ -218,9 +218,12 @@ fn cshake_is_domain_separated() {
 
 // ---------------------------------------------------------------- KangarooTwelve
 
+/// RFC 9861 test vectors for KT128 and KT256, plus prefix-stability and
+/// customization separation checks.
 #[test]
 fn k12_vectors_and_properties() {
     let empty_kt128 = xof(Algorithm::Kt128, 32, b"");
+    assert_eq!(empty_kt128, "1ac2d450fc3b4205d19da7bfca1b37513c0803577ac7167f06fe2ce1f0ef39e5");
     let abc_kt128 = xof(Algorithm::Kt128, 32, b"abc");
     assert_ne!(empty_kt128, abc_kt128);
 
@@ -229,6 +232,7 @@ fn k12_vectors_and_properties() {
     assert!(long_kt128.starts_with(&abc_kt128));
 
     let empty_kt256 = xof(Algorithm::Kt256, 32, b"");
+    assert_eq!(empty_kt256, "b23d2e9cea9f4904e02bec06817fc10ce38ce8e93ef4c89e6537076af8646404");
     let abc_kt256 = xof(Algorithm::Kt256, 32, b"abc");
     assert_ne!(empty_kt256, abc_kt256);
     assert_ne!(abc_kt128, abc_kt256);
@@ -240,16 +244,24 @@ fn k12_vectors_and_properties() {
     assert_ne!(abc_kt256, keyed_kt256);
 }
 
-// ---------------------------------------------------------------- legacy SHAKE seed
-
-/// The pre-cSHAKE personalization: u64 big endian length, then the seed, then
-/// the message. Kept for backwards compatibility only.
+/// SHAKE ignores customization seeds at the hasher layer and rejects them in
+/// option validation; domain separation belongs to cSHAKE.
 #[test]
-fn shake_legacy_seed_vectors() {
+fn shake_ignores_seed_in_hash_input() {
+    assert_eq!(
+        hex_of(Algorithm::Shake128, 32, Some(b"salt"), b"", b"abc"),
+        xof(Algorithm::Shake128, 32, b"abc")
+    );
+    assert_eq!(
+        hex_of(Algorithm::Shake256, 32, Some(b"salt"), b"", b"abc"),
+        xof(Algorithm::Shake256, 32, b"abc")
+    );
     assert_ne!(
         hex_of(Algorithm::Shake128, 32, Some(b"salt"), b"", b"abc"),
         hex_of(Algorithm::CShake128, 32, Some(b"salt"), b"", b"abc")
     );
+    assert!(validate_options(Algorithm::Shake128, None, true, "", false).is_err());
+    assert!(validate_options(Algorithm::Shake256, None, true, "", false).is_err());
 }
 
 // ---------------------------------------------------------------- plumbing
@@ -451,24 +463,57 @@ fn algo_from_name_parsing() {
     assert_eq!(algo_from_name("sha3-512"), Some(Algorithm::Sha3_512));
     assert_eq!(algo_from_name("shake128"), Some(Algorithm::Shake128));
     assert_eq!(algo_from_name("shake-128"), Some(Algorithm::Shake128));
+    assert_eq!(algo_from_name("shake_128"), Some(Algorithm::Shake128));
     assert_eq!(algo_from_name("SHAKE256"), Some(Algorithm::Shake256));
+    assert_eq!(algo_from_name("shake_256"), Some(Algorithm::Shake256));
     assert_eq!(algo_from_name("cshake128"), Some(Algorithm::CShake128));
+    assert_eq!(algo_from_name("cshake_128"), Some(Algorithm::CShake128));
     assert_eq!(algo_from_name("cshake256"), Some(Algorithm::CShake256));
+    assert_eq!(algo_from_name("cshake_256"), Some(Algorithm::CShake256));
     assert_eq!(algo_from_name("kt128"), Some(Algorithm::Kt128));
     assert_eq!(algo_from_name("kt-128"), Some(Algorithm::Kt128));
+    assert_eq!(algo_from_name("kt_128"), Some(Algorithm::Kt128));
     assert_eq!(algo_from_name("KT256"), Some(Algorithm::Kt256));
     assert_eq!(algo_from_name("kt-256"), Some(Algorithm::Kt256));
+    assert_eq!(algo_from_name("kt_256"), Some(Algorithm::Kt256));
     assert_eq!(algo_from_name("unknown-algo"), None);
     assert_eq!(algo_from_name("md5"), None);
 }
 
 // ---------------------------------------------------------------- seed sources
 
-/// Writes a scratch file and hands back its path; removed by the caller.
-fn scratch_file(tag: &str, contents: &[u8]) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("rusha3-test-{}-{}", std::process::id(), tag));
-    fs::write(&path, contents).expect("cannot write scratch file");
-    path
+/// Private per-test directory removed on drop, even when an assertion panics.
+struct ScratchDir {
+    path: std::path::PathBuf,
+}
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("rusha3-test-{}-{}-{}", pid, tag, seq));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create scratch directory {}: {}", path.display(), e),
+            }
+        }
+    }
+
+    fn write(&self, name: &str, contents: &[u8]) -> std::path::PathBuf {
+        let path = self.path.join(name);
+        fs::write(&path, contents).expect("cannot write scratch file");
+        path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 #[test]
@@ -479,30 +524,39 @@ fn seed_from_literal() {
 
 #[test]
 fn seed_from_first_line_of_file() {
-    let path = scratch_file("firstline", b"secret\nsecond line\n");
+    let dir = ScratchDir::new("firstline");
+    let path = dir.write("seed.txt", b"secret\nsecond line\n");
     let seed = resolve_seed_arg(&format!("file:{}", path.display())).unwrap();
-    let _ = fs::remove_file(&path);
     assert_eq!(seed, b"secret", "file: must stop at the first line feed");
+
+    // Strip only a single CRLF/LF terminator so a literal trailing '\r' survives.
+    let cr_path = dir.write("seed-cr.txt", b"secret\r\r\n");
+    let cr_seed = resolve_seed_arg(&format!("file:{}", cr_path.display())).unwrap();
+    assert_eq!(cr_seed, b"secret\r");
 }
 
 #[test]
 fn seed_from_whole_binary_file() {
     // Deliberately not valid UTF-8, and full of line feeds
     let contents = [0x00u8, 0xff, b'\n', 0x80, b'\r', b'\n', 0xfe];
-    let path = scratch_file("binary", &contents);
+    let dir = ScratchDir::new("binary");
+    let path = dir.write("seed.bin", &contents);
     let seed = resolve_seed_arg(&format!("binaryfile:{}", path.display())).unwrap();
-    let _ = fs::remove_file(&path);
     assert_eq!(seed, contents, "binaryfile: must read the file verbatim");
 }
 
 #[test]
-fn empty_seed_files_are_rejected() {
-    let path = scratch_file("empty", b"");
+fn empty_and_invalid_utf8_seed_files_are_rejected() {
+    let dir = ScratchDir::new("empty");
+    let path = dir.write("empty.bin", b"");
     let via_line = resolve_seed_arg(&format!("file:{}", path.display()));
     let via_binary = resolve_seed_arg(&format!("binaryfile:{}", path.display()));
-    let _ = fs::remove_file(&path);
     assert!(via_line.is_err());
     assert!(via_binary.is_err());
+
+    let bad_utf8 = dir.write("bad.txt", &[0xff, 0xfe, b'\n']);
+    let err = resolve_seed_arg(&format!("file:{}", bad_utf8.display())).unwrap_err().to_string();
+    assert!(err.contains("seed file"), "read_line errors must keep file context: {}", err);
 }
 
 // ---------------------------------------------------------------- --seed-base32 and formats
@@ -538,17 +592,17 @@ fn seed_base32_decoding() {
 #[test]
 fn seed_base32_file_sources() {
     let encoded = Base32Unpadded::encode_string(b"confidential-seed");
+    let dir = ScratchDir::new("b32");
 
     // 'file:' prefix
-    let file_path = scratch_file("b32-file", format!("{}\nsecond line", encoded).as_bytes());
+    let file_path = dir.write("seed.txt", format!("{}\nsecond line", encoded).as_bytes());
     let args_file =
         Args::try_parse_from(["rusha3", "--seed-base32", &format!("file:{}", file_path.display())])
             .unwrap();
     assert_eq!(seed_bytes(&args_file).unwrap(), Some(b"confidential-seed".to_vec()));
-    let _ = fs::remove_file(&file_path);
 
     // 'binaryfile:' prefix
-    let bin_path = scratch_file("b32-binfile", encoded.as_bytes());
+    let bin_path = dir.write("seed.bin", encoded.as_bytes());
     let args_bin = Args::try_parse_from([
         "rusha3",
         "--seed-base32",
@@ -556,7 +610,32 @@ fn seed_base32_file_sources() {
     ])
     .unwrap();
     assert_eq!(seed_bytes(&args_bin).unwrap(), Some(b"confidential-seed".to_vec()));
-    let _ = fs::remove_file(&bin_path);
+}
+
+#[test]
+fn seed_hex_and_base32_edge_cases() {
+    // Internal ASCII whitespace is ignored in --seed-hex.
+    let args_hex_ws = Args::try_parse_from(["rusha3", "--seed-hex", "0x de ad\nbe ef"]).unwrap();
+    assert_eq!(seed_bytes(&args_hex_ws).unwrap(), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+
+    // Bare 0x / 0X prefixes are rejected.
+    for bare in ["0x", "0X", "  0x \n"] {
+        let args = Args::try_parse_from(["rusha3", "--seed-hex", bare]).unwrap();
+        assert!(seed_bytes(&args).is_err(), "expected error for --seed-hex {:?}", bare);
+    }
+
+    // Invalid RFC 4648 base32 padding is rejected.
+    for bad in ["MZXW6YTBOI=", "MZXW6YTBOI=========", "===", "========"] {
+        let args = Args::try_parse_from(["rusha3", "--seed-base32", bad]).unwrap();
+        assert!(seed_bytes(&args).is_err(), "expected error for --seed-base32 {:?}", bad);
+    }
+
+    // Unsupported algorithms reject non-empty seed file args before touching disk.
+    let args_sha3_file =
+        Args::try_parse_from(["rusha3", "-a", "sha3-256", "--seed", "file:/nonexistent_seed_xyz"])
+            .unwrap();
+    let err = run(args_sha3_file).unwrap_err().to_string();
+    assert!(err.contains("not supported for sha3-256"), "unexpected error: {}", err);
 }
 
 #[test]
@@ -747,8 +826,9 @@ fn check_and_tag_option_validation() {
 
 #[test]
 fn same_file_has_the_same_key() {
-    let path_a = scratch_file("ident-a", b"contents");
-    let path_b = scratch_file("ident-b", b"contents");
+    let dir = ScratchDir::new("ident");
+    let path_a = dir.write("a", b"contents");
+    let path_b = dir.write("b", b"contents");
 
     let key = |p: &std::path::Path| {
         let file = fs::File::open(p).unwrap();
@@ -758,9 +838,6 @@ fn same_file_has_the_same_key() {
     let a1 = key(&path_a);
     let a2 = key(&path_a);
     let b1 = key(&path_b);
-
-    let _ = fs::remove_file(&path_a);
-    let _ = fs::remove_file(&path_b);
 
     assert!(a1.is_some(), "no file identity available on this platform");
     assert_eq!(a1, a2, "the same file must hash to the same key");
@@ -785,6 +862,16 @@ fn duplicate_registry_notices_changes() {
         Seen::Again { changed: true, .. }
     ));
     assert!(registry.changed(), "a changed duplicate must be recorded");
+
+    // Non-regular tracking (`track_change = false`) ignores size/mtime shifts
+    // and omits storing the first path when `keep_path = false`.
+    let non_regular = DupRegistry::default();
+    assert!(matches!(non_regular.check(2, "first", first, false, false), Seen::First));
+    assert!(matches!(
+        non_regular.check(2, "second", grown, false, false),
+        Seen::Again { changed: false, first_path } if first_path == "second"
+    ));
+    assert!(!non_regular.changed());
 }
 
 // ---------------------------------------------------------------- symlinks
@@ -792,9 +879,9 @@ fn duplicate_registry_notices_changes() {
 #[cfg(unix)]
 #[test]
 fn nofollow_refuses_symlinks_only() {
-    let target = scratch_file("symlink-target", b"contents");
-    let link = std::env::temp_dir().join(format!("rusha3-test-{}-symlink", std::process::id()));
-    let _ = fs::remove_file(&link);
+    let dir = ScratchDir::new("symlink");
+    let target = dir.write("target", b"contents");
+    let link = dir.path.join("link");
     std::os::unix::fs::symlink(&target, &link).expect("cannot create symlink");
 
     let target_str = target.to_str().unwrap().to_string();
@@ -806,9 +893,6 @@ fn nofollow_refuses_symlinks_only() {
     let nofollow_link = open_input(&link_str, true, false).is_ok();
     let link_detected = is_symlink(&link_str);
     let target_detected = is_symlink(&target_str);
-
-    let _ = fs::remove_file(&link);
-    let _ = fs::remove_file(&target);
 
     assert!(plain_target, "the regular file must open normally");
     assert!(plain_link, "without the flag the link must be followed");
@@ -835,7 +919,181 @@ fn mmap_budget_accounts_and_releases() {
     // Dropping the reservations gives the budget back
     assert!(budget.reserve(1000).is_some());
 
-    let disabled = MmapBudget { remaining: AtomicU64::new(u64::MAX), enabled: false };
+    let disabled = MmapBudget::new(false);
+    assert_eq!(disabled.remaining.load(Ordering::Relaxed), 0);
     assert!(disabled.reserve(1).is_none(), "--no-mmap must never map");
     assert!(budget.reserve(0).is_none(), "empty files are not worth mapping");
+}
+
+// ---------------------------------------------------------------- check escaping & classification
+
+#[test]
+fn check_output_and_stderr_escaping() {
+    assert_eq!(format_check_line("plain.txt", "OK"), "plain.txt: OK");
+    assert_eq!(
+        format_check_line("a\nb: OK\nc", "OK"),
+        "\\a\\nb: OK\\nc: OK",
+        "embedded newlines must be escaped with a leading backslash"
+    );
+    assert_eq!(format_check_line("dir\\file\rname", "FAILED"), "\\dir\\\\file\\rname: FAILED");
+    assert_eq!(escape_control_chars("plain"), "plain");
+    assert_eq!(escape_control_chars("a\x1b[31mb\nc"), "a\\u{1b}[31mb\\nc");
+}
+
+#[test]
+fn check_runner_error_classification() {
+    let dir = ScratchDir::new("check-err");
+    let budget = MmapBudget::new(false);
+    let runner = CheckRunner {
+        ignore_symlinks: false,
+        progress: None,
+        budget: &budget,
+        directio: false,
+        stats: false,
+    };
+    let empty_hash = "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a";
+
+    let dash = ParsedChecksum {
+        algo_name: "sha3-256".to_string(),
+        path: "-".to_string(),
+        hash: empty_hash.to_string(),
+    };
+    assert!(matches!(runner.run(0, &dash), CheckOutcome::OtherError(_)));
+
+    let missing = ParsedChecksum {
+        algo_name: "sha3-256".to_string(),
+        path: dir.path.join("does-not-exist").to_string_lossy().into_owned(),
+        hash: empty_hash.to_string(),
+    };
+    assert!(matches!(runner.run(1, &missing), CheckOutcome::Missing(_)));
+
+    let directory = ParsedChecksum {
+        algo_name: "sha3-256".to_string(),
+        path: dir.path.to_string_lossy().into_owned(),
+        hash: empty_hash.to_string(),
+    };
+    assert!(matches!(runner.run(2, &directory), CheckOutcome::OtherError(_)));
+}
+
+#[test]
+fn check_emitter_ignores_only_missing_and_tracks_stats() {
+    let emitter = CheckEmitter::new(true, true);
+    emitter.submit(1, "other", CheckOutcome::OtherError("boom".to_string()), None);
+    emitter.submit(0, "gone", CheckOutcome::Missing("not found".to_string()), None);
+    assert!(emitter.failed());
+    assert_eq!(emitter.stats_missing_ignored.load(Ordering::Relaxed), 1);
+    assert_eq!(emitter.stats_missing_failed.load(Ordering::Relaxed), 0);
+    assert_eq!(emitter.stats_other_error.load(Ordering::Relaxed), 1);
+
+    let quiet = CheckEmitter::new(true, true);
+    quiet.submit(0, "gone", CheckOutcome::Missing("not found".to_string()), None);
+    assert!(!quiet.failed());
+    assert_eq!(quiet.stats_missing_ignored.load(Ordering::Relaxed), 1);
+}
+
+// ---------------------------------------------------------------- progress & monitor
+
+#[test]
+fn progress_sparse_set_accounting_and_restat() {
+    let dir = ScratchDir::new("progress");
+    let growing = dir.write("growing.bin", b"12345");
+    let growing_str = growing.to_string_lossy().into_owned();
+
+    let mut inputs = vec!["-".to_string(), growing_str.clone()];
+    for i in 0..140 {
+        inputs.push(dir.path.join(format!("missing-{}", i)).to_string_lossy().into_owned());
+    }
+
+    let progress = Progress::new(&inputs, false);
+    progress.bar.set_draw_target(ProgressDrawTarget::hidden());
+    {
+        let state = progress.lock_state();
+        assert_eq!(state.pending, 5);
+        assert_eq!(state.settled, 0);
+        assert_eq!(state.remaining, inputs.len());
+        // stdin is excluded from restat_ids.
+        assert_eq!(state.restat_ids.len(), inputs.len() - 1);
+    }
+
+    // Unknown-size input grows settled and total together; finish_file(0) is idempotent.
+    progress.advance(0, 100, true);
+    progress.finish_file(0, 0);
+    progress.finish_file(0, 999);
+    {
+        let state = progress.lock_state();
+        assert_eq!(state.settled, 100);
+        assert_eq!(state.pending, 5);
+        assert_eq!(state.remaining, inputs.len() - 1);
+    }
+
+    // Growing file reflected by restat() and settled with its final size.
+    fs::write(&growing, b"1234567890").unwrap();
+    progress.restat();
+    {
+        let state = progress.lock_state();
+        assert_eq!(state.pending, 10);
+    }
+    progress.advance(1, 6, false);
+    progress.finish_file(1, 0);
+    {
+        let state = progress.lock_state();
+        assert_eq!(state.settled, 106);
+        assert_eq!(state.pending, 0);
+        assert_eq!(state.restat_ids.len(), inputs.len() - 2);
+    }
+
+    // Verify swap_remove keeps restat_pos valid across all remaining slots.
+    for idx in 2..inputs.len() {
+        progress.finish_file(idx, 0);
+    }
+    let state = progress.lock_state();
+    assert_eq!(state.remaining, 0);
+    assert!(state.restat_ids.is_empty());
+    assert_eq!(clamp_u64(u128::from(u64::MAX) + 10), u64::MAX);
+}
+
+#[test]
+fn restat_monitor_stops_promptly() {
+    let inputs = ["-"];
+    let progress = Arc::new(Progress::new(&inputs, false));
+    progress.bar.set_draw_target(ProgressDrawTarget::hidden());
+
+    for _ in 0..5 {
+        let stop = Arc::new(Mutex::new(false));
+        let condvar = Arc::new(Condvar::new());
+        let mut monitor = Some(spawn_restat_monitor(&progress, &stop, &condvar));
+        let start = std::time::Instant::now();
+        shutdown_progress(&stop, &condvar, &mut monitor, Some(&progress));
+        assert!(monitor.is_none());
+        assert!(
+            start.elapsed() < RESTAT_INTERVAL,
+            "shutdown_progress should wake the monitor immediately"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- DirectIoReader
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+#[test]
+fn direct_io_reader_matches_slice_across_sizes() {
+    let dir = ScratchDir::new("directio");
+    let spec = HashSpec { algorithm: Algorithm::Sha3_256, size: 0, seed: None, function_name: b"" };
+
+    for (idx, len) in [1usize, 4095, 4096, 4097, 1024 * 1024 + 17].iter().enumerate() {
+        let data: Vec<u8> = (0..*len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let path = dir.write(&format!("f-{}.bin", idx), &data);
+        let expected = hash_input(DataSource::Slice(&data), &spec, None).unwrap();
+
+        let (file, _) = open_input(&path, false, true).unwrap();
+        let mut reader = DirectIoReader::new(file, *len as u64);
+        let actual = hash_input(DataSource::DirectIo(&mut reader), &spec, None).unwrap();
+        assert_eq!(actual, expected, "DirectIoReader mismatch for size {}", len);
+    }
 }
