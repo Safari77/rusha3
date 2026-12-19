@@ -175,12 +175,12 @@ fn algo_from_name(name: &str) -> Option<Algorithm> {
         "sha3-256" | "sha3_256" | "sha3256" => Some(Algorithm::Sha3_256),
         "sha3-384" | "sha3_384" | "sha3384" => Some(Algorithm::Sha3_384),
         "sha3-512" | "sha3_512" | "sha3512" => Some(Algorithm::Sha3_512),
-        "shake128" | "shake-128" => Some(Algorithm::Shake128),
-        "shake256" | "shake-256" => Some(Algorithm::Shake256),
-        "cshake128" | "cshake-128" => Some(Algorithm::CShake128),
-        "cshake256" | "cshake-256" => Some(Algorithm::CShake256),
-        "kt128" | "kt-128" => Some(Algorithm::Kt128),
-        "kt256" | "kt-256" => Some(Algorithm::Kt256),
+        "shake128" | "shake-128" | "shake_128" => Some(Algorithm::Shake128),
+        "shake256" | "shake-256" | "shake_256" => Some(Algorithm::Shake256),
+        "cshake128" | "cshake-128" | "cshake_128" => Some(Algorithm::CShake128),
+        "cshake256" | "cshake-256" | "cshake_256" => Some(Algorithm::CShake256),
+        "kt128" | "kt-128" | "kt_128" => Some(Algorithm::Kt128),
+        "kt256" | "kt-256" | "kt_256" => Some(Algorithm::Kt256),
         _ => None,
     }
 }
@@ -295,7 +295,7 @@ struct Args {
     check: bool,
 
     /// Valid only with --check: do not fail or report status for files that
-    /// could not be opened (typically because they do not exist).
+    /// do not exist (`NotFound`). Other open errors still fail.
     #[arg(long)]
     ignore_missing: bool,
 
@@ -2097,7 +2097,7 @@ impl CheckRunner<'_> {
         // "-" as a path would clash with stdin being used for the checksum file
         // itself in --check mode. Reject it explicitly.
         if cm.path == "-" {
-            return CheckOutcome::Missing(
+            return CheckOutcome::OtherError(
                 "stdin (-) is not supported as a path in --check files".to_string(),
             );
         }
@@ -2106,9 +2106,16 @@ impl CheckRunner<'_> {
             Ok(f) => f,
             Err(e) => {
                 if self.ignore_symlinks && is_symlink(&cm.path) {
-                    return CheckOutcome::Skipped(format!("skipped symlink: {}", cm.path));
+                    return CheckOutcome::Skipped(format!(
+                        "skipped symlink: {}",
+                        escape_control_chars(&cm.path)
+                    ));
                 }
-                return CheckOutcome::Missing(e.to_string());
+                return if e.kind() == io::ErrorKind::NotFound {
+                    CheckOutcome::Missing(e.to_string())
+                } else {
+                    CheckOutcome::OtherError(e.to_string())
+                };
             }
         };
 
@@ -2257,11 +2264,36 @@ enum CheckOutcome {
     Mismatched(u64),
     /// Input that was deliberately not hashed (e.g. skipped symlink).
     Skipped(String),
-    /// File could not be opened. With --ignore-missing this becomes silent,
-    /// without it the file is reported and counts toward failure.
+    /// File does not exist (`NotFound`). With --ignore-missing this becomes
+    /// silent, without it the file is reported and counts toward failure.
     Missing(String),
-    /// File was opened and hashed, or otherwise failed mid-way.
+    /// File could not be opened for a reason other than `NotFound`, was rejected
+    /// as invalid in --check mode, or failed mid-way.
     OtherError(String),
+}
+
+/// Formats one `--check` stdout line, applying GNU backslash escaping and a
+/// leading `\` when `path` contains `\`, `\n`, or `\r`.
+fn format_check_line(path: &str, status: &str) -> String {
+    let (escaped_any, escaped) = escape_path(path);
+    format!("{}{}: {}", if escaped_any { "\\" } else { "" }, escaped, status)
+}
+
+/// Escapes control characters so paths from checksum files cannot inject
+/// newlines or terminal escape sequences into stderr diagnostics.
+fn escape_control_chars(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Writes check results out, either immediately or in command line order.
@@ -2321,7 +2353,11 @@ impl CheckEmitter {
             self.failed.store(true, Ordering::SeqCst);
             if !STDOUT_BROKEN.swap(true, Ordering::SeqCst) {
                 suspend_progress(progress, || {
-                    safe_eprintln!("rusha3: {}: cannot write result: {}", path, e);
+                    safe_eprintln!(
+                        "rusha3: {}: cannot write result: {}",
+                        escape_control_chars(path),
+                        e
+                    );
                 });
             }
         }
@@ -2360,7 +2396,7 @@ impl CheckEmitter {
                 let _ = self.stats_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                     Some(v.saturating_add(bytes))
                 });
-                self.write_stdout_line(path, &format!("{}: OK", path), progress);
+                self.write_stdout_line(path, &format_check_line(path, "OK"), progress);
             }
             CheckOutcome::Mismatched(bytes) => {
                 self.stats_mismatched.fetch_add(1, Ordering::Relaxed);
@@ -2369,9 +2405,12 @@ impl CheckEmitter {
                 });
                 self.failed.store(true, Ordering::SeqCst);
                 suspend_progress(progress, || {
-                    safe_eprintln!("rusha3: WARNING: {}: computed checksum did NOT match", path);
+                    safe_eprintln!(
+                        "rusha3: WARNING: {}: computed checksum did NOT match",
+                        escape_control_chars(path)
+                    );
                 });
-                self.write_stdout_line(path, &format!("{}: FAILED", path), progress);
+                self.write_stdout_line(path, &format_check_line(path, "FAILED"), progress);
             }
             CheckOutcome::Skipped(note) => {
                 self.stats_skipped.fetch_add(1, Ordering::Relaxed);
@@ -2383,10 +2422,12 @@ impl CheckEmitter {
                 } else {
                     self.stats_missing_failed.fetch_add(1, Ordering::Relaxed);
                     self.failed.store(true, Ordering::SeqCst);
-                    suspend_progress(progress, || safe_eprintln!("rusha3: {}: {}", path, reason));
+                    suspend_progress(progress, || {
+                        safe_eprintln!("rusha3: {}: {}", escape_control_chars(path), reason);
+                    });
                     self.write_stdout_line(
                         path,
-                        &format!("{}: FAILED open or no such file", path),
+                        &format_check_line(path, "FAILED open or no such file"),
                         progress,
                     );
                 }
@@ -2394,8 +2435,10 @@ impl CheckEmitter {
             CheckOutcome::OtherError(reason) => {
                 self.stats_other_error.fetch_add(1, Ordering::Relaxed);
                 self.failed.store(true, Ordering::SeqCst);
-                suspend_progress(progress, || safe_eprintln!("rusha3: {}: {}", path, reason));
-                self.write_stdout_line(path, &format!("{}: FAILED", path), progress);
+                suspend_progress(progress, || {
+                    safe_eprintln!("rusha3: {}: {}", escape_control_chars(path), reason);
+                });
+                self.write_stdout_line(path, &format_check_line(path, "FAILED"), progress);
             }
         }
     }
@@ -2509,6 +2552,9 @@ fn run(mut args: Args) -> BoxResult<i32> {
         }
         if args.base32 || args.no_names {
             safe_eprintln!("rusha3: warning: --base32/--no-names are ignored in --check mode");
+        }
+        if args.avoid_duplicates {
+            safe_eprintln!("rusha3: warning: --avoid-duplicates is ignored in --check mode");
         }
         return run_check(args);
     }
