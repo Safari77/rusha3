@@ -362,13 +362,16 @@ fn a_real_read_error_still_fails() {
 #[test]
 fn digest_encoding() {
     let digest = [0xde, 0xad, 0xbe, 0xefu8];
-    assert_eq!(encode_digest(&digest, false), "deadbeef");
+    assert_eq!(encode_digest(&digest, false).unwrap(), "deadbeef");
     // base32ct's unpadded RFC 4648 alphabet is lower case already
-    assert_eq!(encode_digest(&digest, true), "32w353y");
+    assert_eq!(encode_digest(&digest, true).unwrap(), "32w353y");
 
     let spec = HashSpec { algorithm: Algorithm::Sha3_256, size: 0, seed: None, function_name: b"" };
     let abc = hash_input(DataSource::Slice(b"abc"), &spec, None).unwrap();
-    assert_eq!(encode_digest(&abc, true), "hkmf3j2p4is3ebc4c4wwxu4qxwcv6cdoh2ovew2gx7rekekdcuza");
+    assert_eq!(
+        encode_digest(&abc, true).unwrap(),
+        "hkmf3j2p4is3ebc4c4wwxu4qxwcv6cdoh2ovew2gx7rekekdcuza"
+    );
 }
 
 // ---------------------------------------------------------------- options
@@ -770,11 +773,17 @@ fn duplicate_registry_notices_changes() {
     let first = FileStamp { size: 10, mtime: Some(SystemTime::UNIX_EPOCH) };
     let grown = FileStamp { size: 11, mtime: Some(SystemTime::UNIX_EPOCH) };
 
-    assert!(matches!(registry.check(1, "file", first), Seen::First));
-    assert!(matches!(registry.check(1, "file", first), Seen::Again { changed: false, .. }));
+    assert!(matches!(registry.check(1, "file", first, true, true), Seen::First));
+    assert!(matches!(
+        registry.check(1, "file", first, true, true),
+        Seen::Again { changed: false, .. }
+    ));
     assert!(!registry.changed());
 
-    assert!(matches!(registry.check(1, "file", grown), Seen::Again { changed: true, .. }));
+    assert!(matches!(
+        registry.check(1, "file", grown, true, true),
+        Seen::Again { changed: true, .. }
+    ));
     assert!(registry.changed(), "a changed duplicate must be recorded");
 }
 

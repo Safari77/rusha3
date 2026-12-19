@@ -197,7 +197,7 @@ struct Args {
     #[arg(short = 'a', long, value_enum, ignore_case = true, default_value = "sha3-256")]
     algorithm: Algorithm,
 
-    /// Output size in bytes for SHAKE/cSHAKE [default: 32].
+    /// Output size in bytes for XOFs (SHAKE/cSHAKE/KT128/KT256) [default: 32].
     /// Rejected for the fixed size SHA3 variants.
     #[arg(long)]
     size: Option<usize>,
@@ -206,7 +206,7 @@ struct Args {
     #[arg(long)]
     base32: bool,
 
-    /// Manually specify number of threads (Defaults to logical core count)
+    /// Manually specify number of threads (0 or omitted defaults to logical core count)
     #[arg(short = 't', long)]
     threads: Option<usize>,
 
@@ -289,8 +289,8 @@ struct Args {
     /// and --stats apply. --algorithm and --size are ignored when an algorithm
     /// is encoded in the line itself: for the GNU form the algorithm is taken
     /// from `--algorithm`, for the BSD form it is taken from the line.
-    /// For SHAKE128/256 and CSHAKE128/256 the digest length is inferred from
-    /// the recorded hash, allowing a full-length check.
+    /// For SHAKE128/256, CSHAKE128/256, and KT128/256 the digest length is
+    /// inferred from the recorded hash, allowing a full-length check.
     #[arg(short = 'c', long)]
     check: bool,
 
@@ -612,30 +612,66 @@ fn get_path_size(path: &str, ignore_symlinks: bool) -> u64 {
     meta.map(|m| if m.is_file() { m.len() } else { 0 }).unwrap_or(0)
 }
 
-/// Builds one output line in the default (GNU two-space) format, or the
+/// Writes one output line in the default (GNU two-space) format, or the
 /// BSD-style tag format if `tag` is requested.
-fn format_line(digest: &str, path: &str, show_names: bool, tag: Option<&str>) -> String {
+fn write_formatted_line(
+    mut writer: impl Write,
+    digest: &str,
+    path: &str,
+    show_names: bool,
+    tag: Option<&str>,
+) -> io::Result<()> {
     if !show_names {
-        return digest.to_string();
+        return writeln!(writer, "{}", digest);
     }
     let (escaped_any, escaped) = escape_path(path);
+    let prefix = if escaped_any { "\\" } else { "" };
     if let Some(algo_tag) = tag {
         // NB: a path containing ") = " is inherently ambiguous in BSD form;
         // coreutils has the same limitation.
-        format!("{}{} ({}) = {}", if escaped_any { "\\" } else { "" }, algo_tag, escaped, digest)
+        writeln!(writer, "{}{} ({}) = {}", prefix, algo_tag, escaped, digest)
     } else {
-        format!("{}{}  {}", if escaped_any { "\\" } else { "" }, digest, escaped)
+        writeln!(writer, "{}{}  {}", prefix, digest, escaped)
     }
 }
 
-/// Encodes a byte slice into either lowercase hex or lowercase base32.
-fn encode_digest(digest: &[u8], use_base32: bool) -> String {
-    if use_base32 {
-        // base32ct's unpadded alphabet is already lowercase RFC 4648
-        Base32Unpadded::encode_string(digest)
-    } else {
-        base16ct::lower::encode_string(digest)
+/// Builds one output line in the default (GNU two-space) format, or the
+/// BSD-style tag format if `tag` is requested.
+#[cfg(test)]
+fn format_line(digest: &str, path: &str, show_names: bool, tag: Option<&str>) -> String {
+    let mut out = Vec::new();
+    let _ = write_formatted_line(&mut out, digest, path, show_names, tag);
+    if out.last() == Some(&b'\n') {
+        out.pop();
     }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Encodes a byte slice into either lowercase hex or lowercase base32 using
+/// fallible allocation so very large XOF outputs fail cleanly instead of aborting.
+fn encode_digest(digest: &[u8], use_base32: bool) -> io::Result<String> {
+    let enc_len = if use_base32 {
+        Base32Unpadded::encoded_len(digest)
+    } else {
+        digest.len().checked_mul(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::OutOfMemory, "encoded digest length overflows usize")
+        })?
+    };
+
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(enc_len).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+    buf.resize(enc_len, 0);
+
+    let encoded_len = if use_base32 {
+        // base32ct's unpadded alphabet is already lowercase RFC 4648
+        Base32Unpadded::encode(digest, &mut buf).map_err(|e| io::Error::other(e.to_string()))?.len()
+    } else {
+        base16ct::lower::encode(digest, &mut buf)
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .len()
+    };
+    buf.truncate(encoded_len);
+    String::from_utf8(buf).map_err(|e| io::Error::other(e.to_string()))
 }
 
 thread_local! {
@@ -1310,16 +1346,21 @@ impl Emitter {
                 let _ = self.stats_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                     Some(v.saturating_add(bytes))
                 });
-                let line = format_line(
-                    &encode_digest(&digest, self.base32),
-                    path,
-                    self.show_names,
-                    self.tag,
-                );
+                let encoded = match encode_digest(&digest, self.base32) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.stats_failed.fetch_add(1, Ordering::Relaxed);
+                        self.failed.store(true, Ordering::SeqCst);
+                        suspend_progress(progress, || {
+                            safe_eprintln!("rusha3: {}: cannot encode result: {}", path, e);
+                        });
+                        return;
+                    }
+                };
                 let written = suspend_progress(progress, || {
                     let stdout = io::stdout();
                     let mut handle = stdout.lock();
-                    writeln!(handle, "{}", line)
+                    write_formatted_line(&mut handle, &encoded, path, self.show_names, self.tag)
                 });
                 if let Err(e) = written {
                     self.failed.store(true, Ordering::SeqCst);
@@ -1376,9 +1417,9 @@ enum Seen {
 /// What was recorded the first time a file was visited.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Visit {
-    /// The path as it was given on the command line. Kept from the first visit
-    /// only, since that is the one that produced the digest.
-    path: String,
+    /// The path as it was given on the command line. Kept only when
+    /// --avoid-duplicates needs it for the skip message.
+    path: Option<String>,
     stamp: FileStamp,
 }
 
@@ -1390,20 +1431,29 @@ struct DupRegistry {
 }
 
 impl DupRegistry {
-    fn check(&self, key: u128, path: &str, stamp: FileStamp) -> Seen {
+    fn check(
+        &self,
+        key: u128,
+        path: &str,
+        stamp: FileStamp,
+        keep_path: bool,
+        track_change: bool,
+    ) -> Seen {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         match seen.entry(key) {
             Entry::Vacant(slot) => {
-                slot.insert(Visit { path: path.to_string(), stamp });
+                slot.insert(Visit { path: keep_path.then(|| path.to_string()), stamp });
                 Seen::First
             }
             Entry::Occupied(mut slot) => {
                 let previous = slot.get_mut();
-                let changed = previous.stamp != stamp;
-                let first_path = previous.path.clone();
-                // Compare against the most recent visit, as before, but keep the
-                // path of the first one for the message
-                previous.stamp = stamp;
+                let changed = track_change && previous.stamp != stamp;
+                let first_path = previous.path.clone().unwrap_or_else(|| path.to_string());
+                // Compare against the most recent visit, keeping the first
+                // path for the duplicate message.
+                if track_change {
+                    previous.stamp = stamp;
+                }
                 if changed {
                     self.changed.store(true, Ordering::SeqCst);
                 }
@@ -1476,7 +1526,8 @@ impl Drop for MmapReservation<'_> {
 
 impl MmapBudget {
     fn new(enabled: bool) -> Self {
-        MmapBudget { remaining: AtomicU64::new(mmap_budget_bytes()), enabled }
+        let initial = if enabled { mmap_budget_bytes() } else { 0 };
+        MmapBudget { remaining: AtomicU64::new(initial), enabled }
     }
 
     /// Reserves `want` bytes of mapping budget, or returns None if mapping this
@@ -1541,17 +1592,21 @@ fn available_memory_platform() -> Option<u64> {
 
     let contents = fs::read_to_string("/proc/meminfo").ok()?;
     for line in contents.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.trim().strip_suffix("kB").and_then(|s| s.trim().parse().ok())?;
-            return Some(kb * 1024);
+        if let Some(rest) = line.strip_prefix("MemAvailable:")
+            && let Some(kb) =
+                rest.trim().strip_suffix("kB").and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            return Some(kb.saturating_mul(1024));
         }
     }
-    // Kernel < 3.14: MemAvailable doesn't exist. MemFree is a conservative
+    // Kernel < 3.14 or unparseable MemAvailable: MemFree is a conservative
     // underestimate (ignores reclaimable caches) but safe for budgeting.
     for line in contents.lines() {
-        if let Some(rest) = line.strip_prefix("MemFree:") {
-            let kb: u64 = rest.trim().strip_suffix("kB").and_then(|s| s.trim().parse().ok())?;
-            return Some(kb * 1024);
+        if let Some(rest) = line.strip_prefix("MemFree:")
+            && let Some(kb) =
+                rest.trim().strip_suffix("kB").and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            return Some(kb.saturating_mul(1024));
         }
     }
     None
@@ -1669,10 +1724,18 @@ impl Runner<'_> {
             p.start_file(index, path, if size_unknown.get() { 0 } else { meta.len() });
         }
 
-        // Identity and change detection, both derived from the open handle
-        if let Some(key) = file_key(&file, Path::new(path)) {
-            let stamp = FileStamp { size: meta.len(), mtime: meta.modified().ok() };
-            if let Seen::Again { changed, first_path } = self.registry.check(key, path, stamp) {
+        // Identity and change detection, both derived from the open handle.
+        // Only regular files participate in change detection; non-regular files
+        // are tracked solely when --avoid-duplicates is requested.
+        let is_regular = meta.is_file();
+        let file_len = meta.len();
+        if (self.avoid_duplicates || is_regular)
+            && let Some(key) = file_key(&file, Path::new(path))
+        {
+            let stamp = FileStamp { size: file_len, mtime: meta.modified().ok() };
+            if let Seen::Again { changed, first_path } =
+                self.registry.check(key, path, stamp, self.avoid_duplicates, is_regular)
+            {
                 if changed {
                     suspend_progress(self.progress, || {
                         safe_eprintln!(
@@ -1694,28 +1757,34 @@ impl Runner<'_> {
         }
 
         // Only regular files are worth mapping, and only within the budget.
-        let reservation = if meta.is_file() { self.budget.reserve(meta.len()) } else { None };
+        let use_direct = is_direct && is_regular && file_len > 0;
+        let reservation = if is_regular { self.budget.reserve(file_len) } else { None };
 
         let result = match reservation {
-            // Try to memory map the file for zero-copy hashing. Note: if another
-            // process truncates the file while it is mapped, reading the pages
-            // past the new end raises SIGBUS; use --no-mmap on trees where files
-            // are modified while hashing (not that it would make any sense...)
-            #[allow(unsafe_code)]
-            Some(reservation) => match unsafe { memmap2::MmapOptions::new().map(&file) } {
-                Ok(mmap) => {
-                    let _res = reservation; // Keep reservation alive alongside mmap
-                    #[cfg(unix)]
-                    let _ = mmap.advise(memmap2::Advice::Sequential);
-                    hash_input(DataSource::Slice(&mmap), &self.spec, report)
+            Some(reservation) => {
+                let mut opts = memmap2::MmapOptions::new();
+                if let Ok(len) = usize::try_from(file_len) {
+                    opts.len(len);
                 }
-                // Fallback for mmap failures (e.g., 0-byte files, special filesystems)
-                Err(_) => {
-                    drop(reservation); // Drop reservation on failure
-                    hash_file_reader(file, &self.spec, report, is_direct)
+                // SAFETY: `file` is an open regular file handle mapped read-only
+                // up to the reserved `file_len` snapshot. Concurrent truncation
+                // by another process can raise SIGBUS; `--no-mmap` avoids that.
+                #[allow(unsafe_code)]
+                match unsafe { opts.map(&file) } {
+                    Ok(mmap) => {
+                        let _res = reservation; // Keep reservation alive alongside mmap
+                        #[cfg(unix)]
+                        let _ = mmap.advise(memmap2::Advice::Sequential);
+                        hash_input(DataSource::Slice(&mmap), &self.spec, report)
+                    }
+                    // Fallback for mmap failures (e.g., 0-byte files, special filesystems)
+                    Err(_) => {
+                        drop(reservation); // Drop reservation on failure
+                        hash_file_reader(file, &self.spec, report, use_direct, file_len)
+                    }
                 }
-            },
-            None => hash_file_reader(file, &self.spec, report, is_direct),
+            }
+            None => hash_file_reader(file, &self.spec, report, use_direct, file_len),
         };
 
         match result {
@@ -1891,10 +1960,7 @@ fn validate_checksum_spec(cm: &ParsedChecksum) -> bool {
         Some(a) => a,
         None => return false,
     };
-    if cm.hash.is_empty() || !cm.hash.len().is_multiple_of(2) {
-        return false;
-    }
-    if !cm.hash.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_valid_hex_hash(&cm.hash) {
         return false;
     }
     let byte_len = cm.hash.len() / 2;
@@ -2000,10 +2066,12 @@ impl DirectIoReader {
     const ALIGN: usize = 4096;
     const BUF_SIZE: usize = 1024 * 1024;
 
-    fn try_new(file: fs::File) -> Result<Self, fs::File> {
+    fn new(file: fs::File, file_len: u64) -> Self {
+        let wanted = usize::try_from(file_len).unwrap_or(Self::BUF_SIZE).min(Self::BUF_SIZE);
+        let buf_len = wanted.next_multiple_of(Self::ALIGN).max(Self::ALIGN);
         // Zero-initialize via aligned-vec so uninitialized memory is never read on partial fills.
-        let buf = aligned_vec::avec![[{ Self::ALIGN }] | 0u8; Self::BUF_SIZE];
-        Ok(Self { file, buf })
+        let buf = aligned_vec::avec![[{ Self::ALIGN }] | 0u8; buf_len];
+        Self { file, buf }
     }
 
     fn disable_direct_io(file: &fs::File) -> bool {
@@ -2041,6 +2109,9 @@ impl DirectIoReader {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if file_offset == 0 && e.raw_os_error() == Some(libc::ESPIPE) => {
+                    return pump_reader(&mut self.file, hasher, report);
+                }
                 Err(e)
                     if direct_active
                         && matches!(
@@ -2153,28 +2224,43 @@ impl CheckRunner<'_> {
 
         // Same policy as Runner::hash_file: only regular files are worth
         // mapping, and only within the shared budget.
-        let reservation = if meta.is_file() { self.budget.reserve(meta.len()) } else { None };
+        let is_regular = meta.is_file();
+        let file_len = meta.len();
+        let use_direct = is_direct && is_regular && file_len > 0;
+        let reservation = if is_regular { self.budget.reserve(file_len) } else { None };
 
         let result = match reservation {
-            #[allow(unsafe_code)]
-            Some(res) => match unsafe { memmap2::MmapOptions::new().map(&file) } {
-                Ok(mmap) => {
-                    let _keep = res; // hold the reservation alongside the mapping
-                    #[cfg(unix)]
-                    let _ = mmap.advise(memmap2::Advice::Sequential);
-                    hash_input(DataSource::Slice(&mmap), &spec, report)
+            Some(res) => {
+                let mut opts = memmap2::MmapOptions::new();
+                if let Ok(len) = usize::try_from(file_len) {
+                    opts.len(len);
                 }
-                Err(_) => {
-                    drop(res);
-                    hash_file_reader(file, &spec, report, is_direct)
+                // SAFETY: `file` is an open regular file handle mapped read-only
+                // up to the reserved `file_len` snapshot. Concurrent truncation
+                // by another process can raise SIGBUS; `--no-mmap` avoids that.
+                #[allow(unsafe_code)]
+                match unsafe { opts.map(&file) } {
+                    Ok(mmap) => {
+                        let _keep = res; // hold the reservation alongside the mapping
+                        #[cfg(unix)]
+                        let _ = mmap.advise(memmap2::Advice::Sequential);
+                        hash_input(DataSource::Slice(&mmap), &spec, report)
+                    }
+                    Err(_) => {
+                        drop(res);
+                        hash_file_reader(file, &spec, report, use_direct, file_len)
+                    }
                 }
-            },
-            None => hash_file_reader(file, &spec, report, is_direct),
+            }
+            None => hash_file_reader(file, &spec, report, use_direct, file_len),
         };
 
         match result {
             Ok(actual) => {
-                let actual_hex = base16ct::lower::encode_string(&actual);
+                let actual_hex = match encode_digest(&actual, false) {
+                    Ok(h) => h,
+                    Err(e) => return CheckOutcome::OtherError(e.to_string()),
+                };
                 if actual_hex.eq_ignore_ascii_case(&cm.hash) {
                     CheckOutcome::Matched(hashed.get())
                 } else {
@@ -2228,6 +2314,7 @@ fn hash_file_reader(
     spec: &HashSpec<'_>,
     report: Option<&dyn Fn(u64)>,
     directio: bool,
+    file_len: u64,
 ) -> io::Result<Vec<u8>> {
     #[cfg(any(
         target_os = "linux",
@@ -2237,14 +2324,8 @@ fn hash_file_reader(
         target_os = "dragonfly"
     ))]
     if directio {
-        match DirectIoReader::try_new(file) {
-            Ok(mut reader) => {
-                return hash_input(DataSource::DirectIo(&mut reader), spec, report);
-            }
-            Err(returned_file) => {
-                file = returned_file;
-            }
-        }
+        let mut reader = DirectIoReader::new(file, file_len);
+        return hash_input(DataSource::DirectIo(&mut reader), spec, report);
     }
 
     #[cfg(not(any(
@@ -2254,7 +2335,7 @@ fn hash_file_reader(
         target_os = "netbsd",
         target_os = "dragonfly"
     )))]
-    let _ = directio;
+    let _ = (directio, file_len);
 
     hash_input(DataSource::Reader(&mut file), spec, report)
 }
@@ -2515,7 +2596,9 @@ fn main() -> ExitCode {
         if !STDOUT_BROKEN.load(Ordering::Relaxed) {
             safe_eprintln!("rusha3: cannot flush stdout: {}", e);
         }
-        return ExitCode::from(u8::try_from(EXIT_FAILED).unwrap_or(1));
+        // Preserve EXIT_CHANGED precedence over EXIT_FAILED.
+        let exit_code = if code == EXIT_CHANGED { EXIT_CHANGED } else { EXIT_FAILED };
+        return ExitCode::from(u8::try_from(exit_code).unwrap_or(1));
     }
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
@@ -2536,9 +2619,10 @@ fn run(mut args: Args) -> BoxResult<i32> {
     }
 
     // 2. Configure Thread Pool
-    if let Some(t) = args.threads.and_then(NonZeroUsize::new) {
-        // Note: rayon reads 0 as "decide automatically", so -t 0 is the default
-        let _ = rayon::ThreadPoolBuilder::new().num_threads(t.get()).build_global();
+    if let Some(t) = args.threads.and_then(NonZeroUsize::new)
+        && let Err(e) = rayon::ThreadPoolBuilder::new().num_threads(t.get()).build_global()
+    {
+        safe_eprintln!("rusha3: warning: could not configure {} threads: {}", t, e);
     }
 
     if args.ignore_symlinks && !SUPPORTS_NOFOLLOW {
@@ -2617,12 +2701,8 @@ fn run(mut args: Args) -> BoxResult<i32> {
 
     let stop_monitor = Arc::new(Mutex::new(false));
     let stop_condvar = Arc::new(Condvar::new());
-    // A hidden bar (stderr not a TTY) never shows sizes, so don't pay for the
-    // re-stat thread at all in that case.
-    let mut monitor = progress
-        .as_ref()
-        .filter(|_| io::stderr().is_terminal())
-        .map(|p| spawn_restat_monitor(p, &stop_monitor, &stop_condvar));
+    let mut monitor =
+        progress.as_ref().map(|p| spawn_restat_monitor(p, &stop_monitor, &stop_condvar));
 
     // 6. Hash everything, printing each result as early as the ordering allows
     let registry = DupRegistry::default();
@@ -2682,21 +2762,11 @@ fn run(mut args: Args) -> BoxResult<i32> {
 /// Implements `--check`: reads the named checksum file(s) (or stdin), parses
 /// each line, then re-hashes every referenced file in parallel and compares
 /// the digest to the recorded one.
-fn run_check(mut args: Args) -> BoxResult<i32> {
-    if args.directio && !SUPPORTS_DIRECTIO {
-        safe_eprintln!(
-            "rusha3: warning: --directio is not supported on this platform; using standard I/O"
-        );
-        args.directio = false;
-    }
-
+fn run_check(args: Args) -> BoxResult<i32> {
     // Default algorithm used for GNU-format lines that lack an explicit
     // algorithm tag (i.e. all of them -- the BSD/`--tag` form is the only way
     // to carry the algorithm in the line itself).
     let default_algo = args.algorithm;
-
-    let default_stdin = [String::from("-")];
-    let check_files: &[String] = if args.files.is_empty() { &default_stdin } else { &args.files };
 
     // Read all checksum lines into memory first. Memory use is at most the
     // size of the checksum file(s), so there is no need for a streaming
@@ -2705,15 +2775,10 @@ fn run_check(mut args: Args) -> BoxResult<i32> {
     let mut items: Vec<ParsedChecksum> = Vec::new();
     let mut malformed_lines: usize = 0;
     let mut had_empty_checkfile = false;
-    let mut stdin_consumed = false;
     let mut raw_line: Vec<u8> = Vec::new();
 
-    for arg in check_files {
+    for arg in &args.files {
         let mut reader: Box<dyn io::BufRead> = if arg == "-" {
-            if stdin_consumed {
-                return Err("cannot specify '-' (stdin) more than once".into());
-            }
-            stdin_consumed = true;
             Box::new(io::stdin().lock())
         } else {
             let f = fs::File::open(arg)

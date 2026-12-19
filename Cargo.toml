@@ -19,6 +19,8 @@ base64 = "0.23"
 rayon = "1"
 memmap2 = "0.9"
 indicatif = { version = "0.18", features = ["improved_unicode"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
