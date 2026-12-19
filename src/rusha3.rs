@@ -1873,8 +1873,10 @@ impl DirectIoReader {
                         report(count as u64);
                     }
                     file_offset += count as u64;
-                    if direct_active && !count.is_multiple_of(Self::ALIGN) {
-                        Self::disable_direct_io(&self.file);
+                    if direct_active
+                        && !count.is_multiple_of(Self::ALIGN)
+                        && Self::disable_direct_io(&self.file)
+                    {
                         direct_active = false;
                     }
                 }
