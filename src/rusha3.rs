@@ -793,12 +793,66 @@ fn hash_input(
     }
 }
 
+fn clamp_u64(v: u128) -> u64 {
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
 /// Active entry in Progress tracking expected file size and bytes read so far.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ActiveFile {
-    path: String,
-    stat_size: u64,
-    read_bytes: u64,
+    path: Arc<str>,
+    stat_size: u128,
+    read_bytes: u128,
+    /// Position in `ProgressState::restat_ids`, or `None` for unsized stdin ("-").
+    restat_pos: Option<usize>,
+}
+
+impl ActiveFile {
+    fn contribution(&self) -> u128 {
+        self.stat_size.max(self.read_bytes)
+    }
+}
+
+/// Guarded mutable state for `Progress`, maintaining exact `u128` running totals
+/// and an O(1) sparse set for round-robin re-statting.
+struct ProgressState {
+    /// Inputs not finished yet - whether started or not - indexed directly by
+    /// argument position. `None` once settled by `finish_file`.
+    slots: Vec<Option<ActiveFile>>,
+    /// Compact list of active non-stdin indices for O(1) swap-remove and
+    /// O(MAX_RESTATS_PER_TICK) round-robin re-stat.
+    restat_ids: Vec<usize>,
+    /// Cursor for round-robin re-stat inside `restat_ids`.
+    restat_cursor: usize,
+    /// Exact running sum of `contribution()` across all active slots.
+    pending: u128,
+    /// Bytes belonging to inputs whose size is final: files already hashed,
+    /// plus whatever has been read from stdin (and other unsized sources) so far.
+    settled: u128,
+    /// Total bytes advanced on the bar so far, clamped to `u64::MAX` at the UI.
+    position: u128,
+    /// Last length sent to `ProgressBar`, avoiding redundant `set_length` calls.
+    last_bar_len: u64,
+    /// Inputs still outstanding, only used for the trailing message.
+    remaining: usize,
+}
+
+impl ProgressState {
+    fn total(&self) -> u128 {
+        self.settled.saturating_add(self.pending)
+    }
+
+    fn detach_restat(&mut self, pos: usize) {
+        if pos >= self.restat_ids.len() {
+            return;
+        }
+        self.restat_ids.swap_remove(pos);
+        if let Some(&moved_idx) = self.restat_ids.get(pos)
+            && let Some(Some(moved_file)) = self.slots.get_mut(moved_idx)
+        {
+            moved_file.restat_pos = Some(pos);
+        }
+    }
 }
 
 /// Shared state behind --progress.
@@ -811,18 +865,9 @@ struct ActiveFile {
 /// denominator honest.
 struct Progress {
     bar: ProgressBar,
-    /// Inputs not finished yet - whether started or not - mapped to their
-    /// active progress state.
-    active: Mutex<HashMap<usize, ActiveFile>>,
-    /// Bytes belonging to inputs whose size is final: files already hashed,
-    /// plus whatever has been read from stdin (and other unsized sources) so far.
-    settled: AtomicU64,
-    /// Inputs still outstanding, only used for the trailing message.
-    remaining: AtomicUsize,
+    state: Mutex<ProgressState>,
     /// Whether symlinks should be ignored during stat.
     ignore_symlinks: bool,
-    /// Cursor for round-robin re-stat.
-    restat_cursor: AtomicUsize,
 }
 
 impl Progress {
@@ -833,22 +878,34 @@ impl Progress {
     /// (FIFOs, devices, whose stat() size is not a readable byte count)
     /// contribute nothing.
     ///
-    /// Every input is inserted into `active`, including the ones not started
+    /// Every input is inserted into `slots`, including the ones not started
     /// yet, so the total covers the whole run from the start.
     fn new<S: AsRef<str>>(files: &[S], ignore_symlinks: bool) -> Self {
-        let mut active = HashMap::with_capacity(files.len());
-        let mut total: u64 = 0;
+        let mut slots = Vec::with_capacity(files.len());
+        let mut restat_ids = Vec::with_capacity(files.len());
+        let mut pending: u128 = 0;
+
         for (index, path) in files.iter().enumerate() {
             let path_str = path.as_ref();
-            let size = get_path_size(path_str, ignore_symlinks);
-            active.insert(
-                index,
-                ActiveFile { path: path_str.to_owned(), stat_size: size, read_bytes: 0 },
-            );
-            total += size;
+            let size = u128::from(get_path_size(path_str, ignore_symlinks));
+            let restat_pos = if path_str == "-" {
+                None
+            } else {
+                let pos = restat_ids.len();
+                restat_ids.push(index);
+                Some(pos)
+            };
+            slots.push(Some(ActiveFile {
+                path: Arc::from(path_str),
+                stat_size: size,
+                read_bytes: 0,
+                restat_pos,
+            }));
+            pending = pending.saturating_add(size);
         }
 
-        let bar = ProgressBar::new(total);
+        let initial_len = clamp_u64(pending);
+        let bar = ProgressBar::new(initial_len);
         if !io::stderr().is_terminal() {
             // Never scribble escape sequences into a redirected stderr
             bar.set_draw_target(ProgressDrawTarget::hidden());
@@ -864,24 +921,33 @@ impl Progress {
 
         Progress {
             bar,
-            active: Mutex::new(active),
-            settled: AtomicU64::new(0),
-            remaining: AtomicUsize::new(files.len()),
+            state: Mutex::new(ProgressState {
+                slots,
+                restat_ids,
+                restat_cursor: 0,
+                pending,
+                settled: 0,
+                position: 0,
+                last_bar_len: initial_len,
+                remaining: files.len(),
+            }),
             ignore_symlinks,
-            restat_cursor: AtomicUsize::new(0),
         }
     }
 
     /// A panicking worker must not take the progress display down with it.
-    fn lock_active(&self) -> MutexGuard<'_, HashMap<usize, ActiveFile>> {
-        self.active.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_state(&self) -> MutexGuard<'_, ProgressState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Total = bytes already accounted for + current size of everything pending.
-    fn refresh_total(&self, active: &HashMap<usize, ActiveFile>) {
-        let total = self.settled.load(Ordering::Relaxed)
-            + active.values().map(|f| f.stat_size.max(f.read_bytes)).sum::<u64>();
-        self.bar.set_length(total);
+    /// Pushes the clamped total to the progress bar only when it changed.
+    /// Must be called while holding `state` so bar length updates remain serialized.
+    fn sync_total(&self, state: &mut ProgressState) {
+        let clamped = clamp_u64(state.total());
+        if clamped != state.last_bar_len {
+            state.last_bar_len = clamped;
+            self.bar.set_length(clamped);
+        }
     }
 
     /// Records `bytes` more bytes fed to a hasher.
@@ -890,34 +956,102 @@ impl Progress {
     /// sockets, devices): their length cannot be stat()ed, so the total is
     /// grown alongside the position to keep the percentage meaningful.
     fn advance(&self, index: usize, bytes: u64, size_unknown: bool) {
-        let mut active = self.lock_active();
-        if size_unknown {
-            self.settled.fetch_add(bytes, Ordering::Relaxed);
-            self.refresh_total(&active);
-            self.bar.inc(bytes);
-        } else {
-            if let Some(file) = active.get_mut(&index) {
-                file.read_bytes += bytes;
+        let delta = u128::from(bytes);
+        let bar_delta = {
+            let mut state = self.lock_state();
+            if size_unknown {
+                state.settled = state.settled.saturating_add(delta);
+                self.sync_total(&mut state);
+            } else if let Some(Some(file)) = state.slots.get_mut(index) {
+                let old = file.contribution();
+                file.read_bytes = file.read_bytes.saturating_add(delta);
                 // Avoid stale stat diverging >100% if file grows during hashing
                 if file.read_bytes > file.stat_size {
                     file.stat_size = file.read_bytes;
-                    self.refresh_total(&active);
+                }
+                let new = file.contribution();
+                if new != old {
+                    state.pending = state.pending.saturating_sub(old).saturating_add(new);
+                    self.sync_total(&mut state);
                 }
             }
-            self.bar.inc(bytes);
+
+            let prev_pos = clamp_u64(state.position);
+            state.position = state.position.saturating_add(delta);
+            clamp_u64(state.position).saturating_sub(prev_pos)
+        };
+
+        if bar_delta > 0 {
+            self.bar.inc(bar_delta);
         }
     }
 
     /// Registers the size a started file is expected to contribute; 0 for
     /// inputs whose readable length stat() cannot tell.
     fn start_file(&self, index: usize, path: &str, size: u64) {
-        let mut active = self.lock_active();
-        let read_bytes = active.get(&index).map_or(0, |f| f.read_bytes);
-        active.insert(
-            index,
-            ActiveFile { path: path.to_string(), stat_size: size.max(read_bytes), read_bytes },
-        );
-        self.refresh_total(&active);
+        let mut state = self.lock_state();
+        let new_stat = u128::from(size);
+
+        if index >= state.slots.len() {
+            state.slots.resize_with(index + 1, || None);
+        }
+
+        let existing = state.slots.get_mut(index).and_then(Option::as_mut).is_some();
+        if existing {
+            let mut detach_pos = None;
+            let mut attach_restat = false;
+            let mut delta_pair = None;
+
+            if let Some(Some(file)) = state.slots.get_mut(index) {
+                let old = file.contribution();
+                if file.path.as_ref() != path {
+                    file.path = Arc::from(path);
+                    if path == "-" {
+                        detach_pos = file.restat_pos.take();
+                    } else if file.restat_pos.is_none() {
+                        attach_restat = true;
+                    }
+                }
+                file.stat_size = new_stat.max(file.read_bytes);
+                let new = file.contribution();
+                if new != old {
+                    delta_pair = Some((old, new));
+                }
+            }
+
+            if let Some(pos) = detach_pos {
+                state.detach_restat(pos);
+            } else if attach_restat {
+                let pos = state.restat_ids.len();
+                state.restat_ids.push(index);
+                if let Some(Some(file)) = state.slots.get_mut(index) {
+                    file.restat_pos = Some(pos);
+                }
+            }
+
+            if let Some((old, new)) = delta_pair {
+                state.pending = state.pending.saturating_sub(old).saturating_add(new);
+                self.sync_total(&mut state);
+            }
+        } else {
+            let restat_pos = if path == "-" {
+                None
+            } else {
+                let pos = state.restat_ids.len();
+                state.restat_ids.push(index);
+                Some(pos)
+            };
+            if let Some(slot) = state.slots.get_mut(index) {
+                *slot = Some(ActiveFile {
+                    path: Arc::from(path),
+                    stat_size: new_stat,
+                    read_bytes: 0,
+                    restat_pos,
+                });
+            }
+            state.pending = state.pending.saturating_add(new_stat);
+            self.sync_total(&mut state);
+        }
     }
 
     /// Marks one input as done. `hashed` is how many bytes were really read,
@@ -926,53 +1060,48 @@ impl Progress {
     /// Idempotent per index: the normal path and the panic-catching fallback
     /// may both call it for the same input, and only the first call counts.
     fn finish_file(&self, index: usize, hashed: u64) {
-        let left;
-        {
-            let mut active = self.lock_active();
-            let removed = match active.remove(&index) {
-                Some(f) => f,
-                None => return, // Already settled
-            };
-            // Use the actual hashed bytes, or if 0 (e.g. worker panic or failed),
-            // settle whatever read_bytes were already reported to the bar so
-            // bar position and total never diverge.
-            let bytes_to_settle = if hashed > 0 { hashed } else { removed.read_bytes };
-            self.settled.fetch_add(bytes_to_settle, Ordering::Relaxed);
-            self.refresh_total(&active);
-
-            let prev = self
-                .remaining
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)))
-                .unwrap_or(0);
-            left = prev.saturating_sub(1);
-            self.bar.set_message(format!("{} left", left));
+        let mut state = self.lock_state();
+        let removed = match state.slots.get_mut(index).and_then(Option::take) {
+            Some(f) => f,
+            None => return, // Already settled
+        };
+        if let Some(pos) = removed.restat_pos {
+            state.detach_restat(pos);
         }
+
+        let old = removed.contribution();
+        state.pending = state.pending.saturating_sub(old);
+        // Use the actual hashed bytes, or if 0 (e.g. worker panic or failed),
+        // settle whatever read_bytes were already reported to the bar so
+        // bar position and total never diverge.
+        let bytes_to_settle = if hashed > 0 { u128::from(hashed) } else { removed.read_bytes };
+        state.settled = state.settled.saturating_add(bytes_to_settle);
+        self.sync_total(&mut state);
+
+        state.remaining = state.remaining.saturating_sub(1);
+        self.bar.set_message(format!("{} left", state.remaining));
     }
 
     /// Re-stats unfinished files, picking up growth (or truncation).
     /// Performs metadata queries outside the mutex and caps the batch size.
     fn restat(&self) {
-        let batch: Vec<(usize, String)> = {
-            let active = self.lock_active();
-            if active.is_empty() {
+        let batch: Vec<(usize, Arc<str>)> = {
+            let mut state = self.lock_state();
+            let len = state.restat_ids.len();
+            if len == 0 {
                 return;
             }
-            let mut entries: Vec<(usize, String)> = active
-                .iter()
-                .filter(|(_, f)| f.path != "-")
-                .map(|(&idx, f)| (idx, f.path.clone()))
-                .collect();
-            if entries.is_empty() {
-                return;
+            let count = len.min(Self::MAX_RESTATS_PER_TICK);
+            let start = state.restat_cursor % len;
+            let mut entries = Vec::with_capacity(count);
+            for offset in 0..count {
+                if let Some(&idx) = state.restat_ids.get((start + offset) % len)
+                    && let Some(Some(file)) = state.slots.get(idx)
+                {
+                    entries.push((idx, Arc::clone(&file.path)));
+                }
             }
-            if entries.len() > Self::MAX_RESTATS_PER_TICK {
-                entries.sort_unstable_by_key(|&(idx, _)| idx);
-                let cursor =
-                    self.restat_cursor.fetch_add(Self::MAX_RESTATS_PER_TICK, Ordering::Relaxed)
-                        % entries.len();
-                entries.rotate_left(cursor);
-                entries.truncate(Self::MAX_RESTATS_PER_TICK);
-            }
+            state.restat_cursor = start.saturating_add(count) % len;
             entries
         };
 
@@ -982,13 +1111,22 @@ impl Progress {
             new_sizes.push((index, size));
         }
 
-        let mut active = self.lock_active();
+        let mut state = self.lock_state();
+        let mut changed = false;
         for (index, size) in new_sizes {
-            if let Some(file) = active.get_mut(&index) {
-                file.stat_size = size.max(file.read_bytes);
+            if let Some(Some(file)) = state.slots.get_mut(index) {
+                let old = file.contribution();
+                file.stat_size = u128::from(size).max(file.read_bytes);
+                let new = file.contribution();
+                if new != old {
+                    state.pending = state.pending.saturating_sub(old).saturating_add(new);
+                    changed = true;
+                }
             }
         }
-        self.refresh_total(&active);
+        if changed {
+            self.sync_total(&mut state);
+        }
     }
 }
 
@@ -1004,13 +1142,16 @@ fn suspend_progress<F: FnOnce() -> R, R>(progress: Option<&Progress>, f: F) -> R
 /// Stops the background size monitor and clears the progress line.
 /// Safe to call more than once.
 fn shutdown_progress(
-    stop: &AtomicBool,
+    stop: &Mutex<bool>,
     condvar: &Condvar,
     monitor: &mut Option<thread::JoinHandle<()>>,
     progress: Option<&Progress>,
 ) {
-    stop.store(true, Ordering::SeqCst);
-    condvar.notify_all();
+    {
+        let mut guard = stop.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        condvar.notify_all();
+    }
     if let Some(handle) = monitor.take() {
         let _ = handle.join();
     }
@@ -1149,7 +1290,9 @@ impl Emitter {
                 // (hashed.get()), not from hash_input's return value. The second
                 // field of Outcome::Digest carries it for future per-file reporting;
                 // stats_bytes accumulates it here.
-                self.stats_bytes.fetch_add(bytes, Ordering::Relaxed);
+                let _ = self.stats_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_add(bytes))
+                });
                 let line = format_line(
                     &encode_digest(&digest, self.base32),
                     path,
@@ -1432,7 +1575,7 @@ impl Runner<'_> {
         let size_unknown = Cell::new(is_stdin);
 
         let reporter = |n: u64| {
-            hashed.set(hashed.get() + n);
+            hashed.set(hashed.get().saturating_add(n));
             if let Some(p) = self.progress {
                 p.advance(index, n, size_unknown.get());
             }
@@ -1918,7 +2061,7 @@ impl CheckRunner<'_> {
         let size_unknown = Cell::new(false);
 
         let reporter = |n: u64| {
-            hashed.set(hashed.get() + n);
+            hashed.set(hashed.get().saturating_add(n));
             if let Some(p) = self.progress {
                 p.advance(index, n, size_unknown.get());
             }
@@ -2025,25 +2168,24 @@ impl CheckRunner<'_> {
 /// Stopped by shutdown_progress().
 fn spawn_restat_monitor(
     progress: &Arc<Progress>,
-    stop: &Arc<AtomicBool>,
+    stop: &Arc<Mutex<bool>>,
     condvar: &Arc<Condvar>,
-    mutex: &Arc<Mutex<()>>,
 ) -> thread::JoinHandle<()> {
     let progress = Arc::clone(progress);
     let stop = Arc::clone(stop);
     let condvar = Arc::clone(condvar);
-    let mutex = Arc::clone(mutex);
     thread::spawn(move || {
         let mut since_restat = Duration::ZERO;
         loop {
-            let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, timeout) =
-                condvar.wait_timeout(guard, MONITOR_TICK).unwrap_or_else(|e| e.into_inner());
-            drop(guard);
-
-            if stop.load(Ordering::SeqCst) {
+            let guard = stop.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, timeout) = condvar
+                .wait_timeout_while(guard, MONITOR_TICK, |stopped| !*stopped)
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard {
                 return;
             }
+            drop(guard);
+
             if timeout.timed_out() {
                 since_restat += MONITOR_TICK;
                 if since_restat >= RESTAT_INTERVAL {
@@ -2215,12 +2357,16 @@ impl CheckEmitter {
         match outcome {
             CheckOutcome::Matched(bytes) => {
                 self.stats_ok.fetch_add(1, Ordering::Relaxed);
-                self.stats_bytes.fetch_add(bytes, Ordering::Relaxed);
+                let _ = self.stats_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_add(bytes))
+                });
                 self.write_stdout_line(path, &format!("{}: OK", path), progress);
             }
             CheckOutcome::Mismatched(bytes) => {
                 self.stats_mismatched.fetch_add(1, Ordering::Relaxed);
-                self.stats_bytes.fetch_add(bytes, Ordering::Relaxed);
+                let _ = self.stats_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_add(bytes))
+                });
                 self.failed.store(true, Ordering::SeqCst);
                 suspend_progress(progress, || {
                     safe_eprintln!("rusha3: WARNING: {}: computed checksum did NOT match", path);
@@ -2400,15 +2546,14 @@ fn run(mut args: Args) -> BoxResult<i32> {
     };
     let progress_ref = progress.as_deref();
 
-    let stop_monitor = Arc::new(AtomicBool::new(false));
+    let stop_monitor = Arc::new(Mutex::new(false));
     let stop_condvar = Arc::new(Condvar::new());
-    let stop_mutex = Arc::new(Mutex::new(()));
     // A hidden bar (stderr not a TTY) never shows sizes, so don't pay for the
     // re-stat thread at all in that case.
     let mut monitor = progress
         .as_ref()
         .filter(|_| io::stderr().is_terminal())
-        .map(|p| spawn_restat_monitor(p, &stop_monitor, &stop_condvar, &stop_mutex));
+        .map(|p| spawn_restat_monitor(p, &stop_monitor, &stop_condvar));
 
     // 6. Hash everything, printing each result as early as the ordering allows
     let registry = DupRegistry::default();
@@ -2574,12 +2719,10 @@ fn run_check(mut args: Args) -> BoxResult<i32> {
     };
     let progress_ref = progress.as_deref();
 
-    let stop_monitor = Arc::new(AtomicBool::new(false));
+    let stop_monitor = Arc::new(Mutex::new(false));
     let stop_condvar = Arc::new(Condvar::new());
-    let stop_mutex = Arc::new(Mutex::new(()));
-    let mut monitor = progress
-        .as_ref()
-        .map(|p| spawn_restat_monitor(p, &stop_monitor, &stop_condvar, &stop_mutex));
+    let mut monitor =
+        progress.as_ref().map(|p| spawn_restat_monitor(p, &stop_monitor, &stop_condvar));
 
     let no_mmap = args.no_mmap || args.directio;
     let budget = MmapBudget::new(!no_mmap);
